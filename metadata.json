@@ -1,0 +1,10 @@
+{
+  "author": "msgicmarcy",
+  "email": "",
+  "website": "https://magicmarcy.de",
+  "version": "0.1",
+  "releaseDate": "2025-11-29",
+  "license": "MIT",
+  "compatible": "3.14.1",
+  "notes": "Initial MVP version."
+}
