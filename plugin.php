@@ -1,20 +1,52 @@
 <?php
 
+/**
+ * Keyword Gap Analyzer plugin for Bludit: analyzes configured keywords across content
+ * and offers quick links to create missing posts.
+ *
+ * MIT License
+ * Copyright (c) 2025 magimarcy
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
 class pluginKeywordGapAnalyzer extends Plugin
 {
+  /**
+   * Initialize default configuration fields.
+   */
   public function init()
   {
-    // Konfigurationsfelder des Plugins
+    // Plugin configuration fields
     $this->dbFields = array(
       'rawKeywords'      => '',
       'matchMode'        => 'phrase', // phrase | all | any
-      'includeScheduled' => '1',      // '1' = geplante Beitraege mitzaehlen, '0' = nur veroefentlichte
-      'goodThreshold'    => '3',      // ab wie vielen Treffern gilt ein Keyword als "Gut abgedeckt"
+      'includeScheduled' => '1',      // '1' = include scheduled posts, '0' = only published
+      'goodThreshold'    => '3',      // minimum hits to mark a keyword as "well covered"
       'sortMode'         => 'input'   // input | status
     );
   }
 
-  // Add link in the admin sidebar
+  /**
+   * Add navigation link in the admin sidebar.
+   *
+   * @return string
+   */
   public function adminSidebar()
   {
     global $L;
@@ -24,7 +56,7 @@ class pluginKeywordGapAnalyzer extends Plugin
 
     $html  = '<a class="nav-link" href="' . $url . '">';
     $html .= '<span class="oi oi-share-boxed" aria-hidden="true"></span> ';
-    $html .= 'Keyword Gap Analyzer';
+    $html .= $L->get('kga-sidebar-label');
     $html .= '</a>';
 
     // https://magicmarcy.de/admin/configure-plugin/pluginkeywordgapanalyzer
@@ -33,9 +65,122 @@ class pluginKeywordGapAnalyzer extends Plugin
     return $html;
   }
 
+  /**
+   * Prefill tags on the new-content page when a keyword was selected in the table.
+   *
+   * @return string JavaScript injected into the admin head
+   */
+  public function adminHead()
+  {
+    if (!isset($_GET['kga_keyword'])) {
+      return '';
+    }
+
+    $rawKeyword = trim((string)$_GET['kga_keyword']);
+    if ($rawKeyword === '') {
+      return '';
+    }
+
+    $keywordJson = json_encode($rawKeyword);
+
+    $script = <<<HTML
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  // Only run on the "new content" page
+  if (window.location.pathname.indexOf('new-content') === -1) {
+    return;
+  }
+
+  var params = new URLSearchParams(window.location.search || '');
+  if (!params.has('kga_keyword')) {
+    return;
+  }
+
+  var keyword = {$keywordJson};
+  var tokens = (keyword || '').split(/\\s+/).filter(function (p) {
+    return p.trim() !== '';
+  });
+
+  if (!tokens.length) {
+    return;
+  }
+
+  var selectors = [
+    'input[name="tags"]',
+    '#jstags',
+    '#jsTags',
+    '#jsmeta-tags',
+    'input[data-role="tagsinput"]'
+  ];
+
+  var tagField = null;
+  for (var i = 0; i < selectors.length; i++) {
+    var candidate = document.querySelector(selectors[i]);
+    if (candidate) {
+      tagField = candidate;
+      break;
+    }
+  }
+
+  if (!tagField) {
+    return;
+  }
+
+  // If a jQuery tagsinput widget is present, add tokens individually
+  if (window.jQuery && typeof window.jQuery(tagField).tagsinput === 'function') {
+    var existingItems = window.jQuery(tagField).tagsinput('items') || [];
+    var existingLower = existingItems.map(function (item) {
+      return (item || '').toString().toLowerCase();
+    });
+
+    tokens.forEach(function (t) {
+      var lower = t.toLowerCase();
+      if (existingLower.indexOf(lower) === -1) {
+        window.jQuery(tagField).tagsinput('add', t);
+        existingLower.push(lower);
+      }
+    });
+    return;
+  }
+
+  // Fallback: populate plain input as comma-separated tags
+  var current = (tagField.value || '').trim();
+  var parts = current
+    ? current.split(',').map(function (p) { return p.trim(); }).filter(Boolean)
+    : [];
+
+  var partsLower = parts.map(function (p) { return p.toLowerCase(); });
+
+  tokens.forEach(function (t) {
+    var lower = t.toLowerCase();
+    if (partsLower.indexOf(lower) === -1) {
+      parts.push(t);
+      partsLower.push(lower);
+    }
+  });
+
+  tagField.value = parts.join(',');
+
+  // Trigger events so that attached UI components refresh
+  tagField.dispatchEvent(new Event('input', { bubbles: true }));
+  tagField.dispatchEvent(new Event('change', { bubbles: true }));
+});
+</script>
+HTML;
+
+    return $script;
+  }
+
+  /**
+   * Render the admin configuration form and the keyword analysis table.
+   *
+   * @return string
+   */
   public function form()
   {
-    // Aktuell gespeicherte Werte holen
+    global $L;
+
+    // Load current settings
     $rawKeywords = $this->getValue('rawKeywords');
     $matchMode   = $this->getValue('matchMode');
     if (empty($matchMode)) {
@@ -57,18 +202,16 @@ class pluginKeywordGapAnalyzer extends Plugin
       $sortMode = 'input';
     }
 
-    // Schwellwert fuer "Gut abgedeckt"
+    // Build layout container
     $html = '<div class="kga-layout">';
     $html .= '<div class="kga-column kga-column-left">';
-    $html .= '<label for="goodThreshold"><strong>Schwellwert "Gut abgedeckt":</strong></label>';
-    $html .= '<input type="number" min="1" id="goodThreshold" name="goodThreshold" value="' . $goodThreshold . '" style="width:80px;"> Treffer oder mehr gelten als <em>Gut abgedeckt</em>.';
 
-    // Sortiermodus fuer die Analyse
-    $html .= '<label><strong>Sortierung der Analyse:</strong></label>';
-    $html .= '<label><input type="radio" name="sortMode" value="input"' . ($sortMode === 'input' ? ' checked' : '') . '> Reihenfolge wie in der Keyword-Liste</label>';
-    $html .= '<label><input type="radio" name="sortMode" value="status"' . ($sortMode === 'status' ? ' checked' : '') . '> Nach Themenbereich / Status sortieren</label>';
+    // Sorting mode selection
+    $html .= '<label><strong>' . $L->get('kga-sort-label') . '</strong></label>';
+    $html .= '<label><input type="radio" name="sortMode" value="input"' . ($sortMode === 'input' ? ' checked' : '') . '> ' . $L->get('kga-sort-input') . '</label>';
+    $html .= '<label><input type="radio" name="sortMode" value="status"' . ($sortMode === 'status' ? ' checked' : '') . '> ' . $L->get('kga-sort-status') . '</label>';
 
-    // Grund-Layout: zwei Spalten oberhalb der Tabelle
+    // Two-column layout above the results table
     $html .= '<style>
         .kga-layout {
             display: flex;
@@ -87,6 +230,9 @@ class pluginKeywordGapAnalyzer extends Plugin
             flex: 1 1 260px;
             max-width: 55%;
         }
+        .button-area {
+            margin-top:15px;
+        }
         @media (max-width: 900px) {
             .kga-column-left,
             .kga-column-right {
@@ -98,117 +244,68 @@ class pluginKeywordGapAnalyzer extends Plugin
     
 
     // ------------------------------------------------------
-    // Linke Spalte: Eingabe / Konfiguration
+    // Left column: input / configuration
     // ------------------------------------------------------
     
 
-    $html .= '<p><label for="matchMode"><strong>Matching-Modus:</strong></label>';
+    $html .= '<p><label for="matchMode"><strong>' . $L->get('kga-matchmode-label') . '</strong></label>';
     $html .= '<select name="matchMode" id="matchMode">';
-    $html .= '<option value="phrase"' . ($matchMode === 'phrase' ? ' selected' : '') . '>Exakte Phrase (Standard)</option>';
-    $html .= '<option value="all"'    . ($matchMode === 'all'    ? ' selected' : '') . '>Alle Woerter muessen vorkommen (AND)</option>';
-    $html .= '<option value="any"'    . ($matchMode === 'any'    ? ' selected' : '') . '>Mindestens ein Wort reicht (OR)</option>';
+    $html .= '<option value="phrase"' . ($matchMode === 'phrase' ? ' selected' : '') . '>' . $L->get('kga-matchmode-phrase') . '</option>';
+    $html .= '<option value="all"'    . ($matchMode === 'all'    ? ' selected' : '') . '>' . $L->get('kga-matchmode-all') . '</option>';
+    $html .= '<option value="any"'    . ($matchMode === 'any'    ? ' selected' : '') . '>' . $L->get('kga-matchmode-any') . '</option>';
     $html .= '</select></p>';
 
-    // Einschraenkung der analysierten Beitraege
-    $html .= '<label><strong>Einbezogene Beitraege:</strong></label>';
-    $html .= '<label><input type="checkbox" name="includeScheduled" value="1"' . ($includeScheduled === '1' ? ' checked' : '') . '> Geplante Beitraege mit analysieren</label>';
+    // Restrict which posts are analyzed
+    $html .= '<label><strong>' . $L->get('kga-include-label') . '</strong></label>';
+    $html .= '<label><input type="checkbox" name="includeScheduled" value="1"' . ($includeScheduled === '1' ? ' checked' : '') . '> ' . $L->get('kga-include-scheduled') . '</label>';
 
-    // Schwellwert fuer "Gut abgedeckt"
-    $html .= '<p><label for="goodThreshold"><strong>Schwellwert "Gut abgedeckt":</strong></label><br>';
-    $html .= '<input type="number" min="1" id="goodThreshold" name="goodThreshold" value="' . $goodThreshold . '" style="width:80px;"> Treffer oder mehr gelten als <em>Gut abgedeckt</em>.';
-    $html .= '</p>';
-
-    // Import / Export Buttons
-    $html .= '<p>';
-    $html .= '<button type="button" class="btn btn-secondary" id="kgaExportBtn">Exportieren</button> ';
-    $html .= '<button type="button" class="btn btn-secondary" id="kgaImportBtn">Importieren</button>';
-    $html .= '<input type="file" id="kgaImportFile" accept=".txt,.cfg,.kga" style="display:none;">';
+    // Threshold for "well covered"
+    $html .= '<p><label for="goodThreshold"><strong>' . $L->get('kga-threshold-label') . '</strong></label><br>';
+    $html .= '<input type="number" min="1" id="goodThreshold" name="goodThreshold" value="' . $goodThreshold . '" style="width:80px;"> ' . $L->get('kga-threshold-help');
     $html .= '</p>';
 
     $html .= '<hr/>';
 
-    $html .= '<p>Ein Keyword pro Zeile. Leere Zeilen werden ignoriert.</p>';
-    $html .= '<p>Mit Zeilen wie <code>[Java Grundlagen]</code> kannst du Themenbereiche definieren.</p>';
-    $html .= '<p>Mit einem vorangestellten Ausrufezeichen setzt du ein Keyword auf hohe Prioritaet, z.B. <code>! java interviewfragen</code>.</p>';
+    $html .= '<p>' . $L->get('kga-help-one-per-line') . '</p>';
+    $html .= '<p>' . $L->get('kga-help-groups') . '</p>';
+    $html .= '<p>' . $L->get('kga-help-priority') . '</p>';
 
-    // Textarea fuer die Keywordliste
+    // Textarea for the keyword list
     $html .= '<textarea name="rawKeywords" id="rawKeywords" ';
     $html .= 'style="width:100%;height:174px;">';
     $html .= htmlspecialchars($rawKeywords, ENT_QUOTES, 'UTF-8');
     $html .= '</textarea>';
 
-    $html .= '</div>'; // Ende linke Spalte
+    // Import / Export buttons
+    $html .= '<div class="button-area">';
+    $html .= '<p>';
+    $html .= '<button type="button" class="btn btn-secondary" id="kgaExportBtn">' . $L->get('kga-export') . '</button> ';
+    $html .= '<button type="button" class="btn btn-secondary" id="kgaImportBtn">' . $L->get('kga-import') . '</button>';
+    $html .= '<input type="file" id="kgaImportFile" accept=".txt,.cfg,.kga" style="display:none;">';
+    $html .= '</p>';
+    $html .= '</div>';
+
+    $html .= '</div>'; // End left column
 
     // ------------------------------------------------------
-    // Rechte Spalte: Beschreibung / Erklaerung
+    // Right column: description / explanation
     // ------------------------------------------------------
     $html .= '<div class="kga-column kga-column-right" style="padding: 0 10px; background-color: #f5f3f3; border-radius: 6px;">';
-
-    $html .= '<label><strong>Beschreibung:</strong></label>';
-
-    $html .= '<p>'
-      . 'Mit diesem Plugin kannst du schnell erkennen, welche Themen auf deinem Blog bereits gut abgedeckt sind '
-      . 'und wo noch Inhalte fehlen. Du definierst dafür eigene <strong>Themenbereiche</strong> und '
-      . '<strong>Keywords</strong> – jeder Bereich beginnt mit einer Zeile wie '
-      . '<code>[Java Grundlagen]</code>, gefolgt von den zugehörigen Keywords (jeweils eine Zeile).'
-      . '</p>';
-
-    $html .= '<p>'
-      . 'Der <strong>Matching-Modus</strong> bestimmt, wie das Plugin nach Keywords sucht:<br>'
-      . '• <strong>Exakte Phrase</strong> – sucht den vollständigen Ausdruck<br>'
-      . '• <strong>Alle Wörter (AND)</strong> – alle Teile müssen vorkommen<br>'
-      . '• <strong>Mindestens ein Wort (OR)</strong> – ein Wort genügt'
-      . '</p>';
-
-    $html .= '<p>'
-      . 'Über <strong>Import</strong> und <strong>Export</strong> kannst du deine Keyword-Liste sichern '
-      . 'oder zwischen Installationen übertragen.'
-      . '</p>';
-
-    $html .= '<p>'
-      . 'Nach dem Speichern analysiert das Plugin alle veröffentlichten und – sofern oben aktiviert – geplanten Beitraege und zeigt dir pro Keyword:<br>'
-      . '• den <strong>Status</strong> (Gap, Unterabgedeckt, Gut abgedeckt)<br>'
-      . '• die Anzahl gefundener Beitraege<br>'
-      . '• Beispiele passender Artikel (max. 5 Artikel werden angezeigt)'
-      . '</p>';
-
-    $html .= '<p>'
-      . 'Die Ergebnisse sind nach Themenbereichen gruppiert, farblich markiert und bieten mit '
-      . '<strong>"Beitrag anlegen"</strong> eine schnelle Möglichkeit, direkt neue Inhalte zu erstellen.'
-      . '</p>';
-
-    $html .= '<p>'
-      . '<strong>Gewichtung und Auswertung:</strong><br>'
-      . 'Für jedes Keyword wird gezählt, in wie vielen veröffentlichten Beiträgen es vorkommt. '
-      . 'Die Erkennung richtet sich dabei nach dem eingestellten Matching-Modus. '
-      . 'Auf Basis dieser Trefferzahl wird der Status bestimmt:'
-      . '</p>';
-
-    $html .= '<p>'
-      . '• <strong>Gap</strong>: 0 Treffer – das Keyword kommt in keinem Beitrag vor.<br>'
-      . '• <strong>Unterabgedeckt</strong>: 1–2 Treffer – Thema ist vorhanden, aber dünn vertreten.<br>'
-      . '• <strong>Gut abgedeckt</strong>: ab 3 Treffern – das Keyword ist umfassend behandelt.'
-      . '</p>';
-
-    $html .= '<p>'
-      . 'Diese Werte werden zusätzlich je Themenbereich in der Gruppenüberschrift zusammengefasst '
-      . '(Keywords, Gaps, Unterabgedeckt, Gut abgedeckt).'
-      . '</p>';
-
-    $html .= '<p>'
-      . 'Hinweis: Bei der Analyse wird der sichtbare Tag-Name (z.B. "Java EE"), nicht der technische Slug '
-      . '(z.B. "java-ee") verwendet.'
-      . '</p>';
-
-    $html .= '</div>'; // Ende rechte Spalte
-
-    $html .= '</div>'; // Ende .kga-layout (Zweispalten-Container)
+    $html .= '<label><strong>' . $L->get('kga-desc-title') . '</strong></label>';
+    $html .= '<p>' . $L->get('kga-desc-p1') . '</p>';
+    $html .= '<p>' . $L->get('kga-desc-p2') . '</p>';
+    $html .= '<p>' . $L->get('kga-desc-p3') . '</p>';
+    $html .= '<p>' . $L->get('kga-desc-p4') . '</p>';
+    $html .= '<p>' . $L->get('kga-desc-p5') . '</p>';
+    $html .= '<p>' . $L->get('kga-desc-p6') . '</p>';
+    $html .= '</div>'; // End right column
+    $html .= '</div>'; // End .kga-layout (two-column container)
 
     // ------------------------------------------------------
-    // Analyse / Tabelle unterhalb der beiden Spalten
+    // Analysis / table below the two columns
     // ------------------------------------------------------
 
-    // Keywords und Gruppen parsen
+    // Parse keywords and groups
     $parsed      = $this->parseKeywords($rawKeywords);
     $keywords    = $parsed['keywords'];
     $groups      = $parsed['groups'];
@@ -216,21 +313,23 @@ class pluginKeywordGapAnalyzer extends Plugin
     $orders      = isset($parsed['order']) ? $parsed['order'] : array();
     $groupOrder  = isset($parsed['groupOrder']) ? $parsed['groupOrder'] : array();
 
-    // Nur analysieren, wenn ueberhaupt Keywords da sind
+    // Only analyze when keywords exist
     if (!empty($keywords)) {
       $results = $this->analyzeKeywords($keywords, $matchMode);
       $html   .= $this->renderResultsTable($results, $groups, $orders, $groupOrder, $priorities);
     } else {
-      $html .= '<p><em>Keine Keywords eingetragen – keine Analyse moeglich.</em></p>';
+      $html .= '<p><em>' . $L->get('kga-no-keywords') . '</em></p>';
     }
 
-    // JavaScript fuer Import / Export
+    // JavaScript for import / export
+    $importAlert = json_encode($L->get('kga-import-alert'));
     $html .= '<script>
         (function() {
             var exportBtn = document.getElementById("kgaExportBtn");
             var importBtn = document.getElementById("kgaImportBtn");
             var importFile = document.getElementById("kgaImportFile");
             var textarea = document.getElementById("rawKeywords");
+            var importAlert = ' . $importAlert . ';
 
             if (exportBtn && textarea) {
                 exportBtn.addEventListener("click", function() {
@@ -269,7 +368,7 @@ class pluginKeywordGapAnalyzer extends Plugin
                     reader.onload = function(evt) {
                         var text = evt.target.result || "";
                         textarea.value = text;
-                        alert("Import abgeschlossen. Bitte Speichern nicht vergessen, damit die Änderungen übernommen werden.");
+                        alert(importAlert);
                     };
                     reader.readAsText(file, "UTF-8");
                 });
@@ -281,17 +380,19 @@ class pluginKeywordGapAnalyzer extends Plugin
   }
 
     // ---------------------------------------------------------------------
-    // Hilfsfunktionen
+    // Helper functions
     // ---------------------------------------------------------------------
 
   /**
-   * Wandelt den rohen Text aus der Textarea in eine sortierte, eindeutige
-   * Keyword-Liste um und weist jedem Keyword einen Themenbereich zu.
+   * Convert the raw textarea content into a sorted, unique keyword list and assign groups.
    *
    * Syntax:
-   * [Bereichsname]
-   * keyword eins
-   * keyword zwei
+   * [Group name]
+   * keyword one
+   * keyword two
+   *
+   * @param string $raw Raw textarea input
+   * @return array{keywords:array,groups:array,priorities:array,order:array,groupOrder:array}
    */
   private function parseKeywords($raw)
   {
@@ -313,7 +414,7 @@ class pluginKeywordGapAnalyzer extends Plugin
         continue;
       }
 
-      // Bereichsdefinition? Zeilen der Form [Name]
+      // Group definition lines look like [Name]
       if ($lineTrimmed[0] === '[' && substr($lineTrimmed, -1) === ']') {
         $groupName = trim(substr($lineTrimmed, 1, -1));
         if ($groupName === '') {
@@ -326,18 +427,18 @@ class pluginKeywordGapAnalyzer extends Plugin
         continue;
       }
 
-      // Prioritaet erkennen: fuehrendes "!" bedeutet hohe Prioritaet
+      // Detect priority: leading "!" marks high priority
       $priority = 'normal';
       if ($lineTrimmed[0] === '!') {
         $priority    = 'high';
         $lineTrimmed = ltrim(substr($lineTrimmed, 1));
         if ($lineTrimmed === '') {
-          // reine "!"-Zeile ignorieren
+          // Ignore lines that are only "!"
           continue;
         }
       }
 
-      // Normales Keyword
+      // Normal keyword
       $keyword = strtolower($lineTrimmed);
 
       if (!in_array($keyword, $keywords, true)) {
@@ -350,14 +451,14 @@ class pluginKeywordGapAnalyzer extends Plugin
           $groupOrder[$currentGroup] = $groupCounter++;
         }
       } else {
-        // Mehrfacheintrag: hohe Prioritaet gewinnt
+        // Duplicate entry: high priority wins
         if ($priority === 'high') {
           $priorities[$keyword] = 'high';
         }
       }
     }
 
-    // Bestehendes Verhalten: alphabetische Liste fuer Anzeige / Validierung
+    // Keep existing behavior: alphabetical list for display/validation
     sort($keywords);
 
     return array(
@@ -370,22 +471,25 @@ class pluginKeywordGapAnalyzer extends Plugin
   }
 
   /**
-   * Analysiert fuer jedes Keyword, in wie vielen Seiten es vorkommt.
+   * Count how often each keyword appears across relevant pages.
+   *
+   * @param array  $keywords  List of normalized keywords
+   * @param string $matchMode Matching mode (phrase|all|any)
+   * @return array
    */
   private function analyzeKeywords($keywords, $matchMode = 'phrase')
   {
-    // Ergebnis-Struktur vorbereiten: fuer jedes Keyword einen Zaehler und eine Seitenliste
+    // Prepare result structure: counter and page list per keyword
     $results = array();
 
     foreach ($keywords as $keyword) {
       $results[$keyword] = array(
         'count' => 0,
-        'pages' => array() // hier speichern wir spaeter title + permalink + status
+        'pages' => array() // will hold title + permalink (+status for context)
       );
     }
 
-    // Alle relevanten Seiten (published + scheduled, ohne Drafts/Autosaves)
-    // werden ueber die Hilfsfunktion geladen
+    // Load all relevant pages (published + optional scheduled, excluding drafts/autosaves)
     $pagesMeta = $this->loadPagesForKeywordAnalysis();
 
     foreach ($pagesMeta as $pageMeta) {
@@ -395,13 +499,13 @@ class pluginKeywordGapAnalyzer extends Plugin
 
       $key = $pageMeta['key'];
 
-      // Seite ueber Bludit-API aufbauen, damit Titel, Permalink etc. sicher stimmen
+      // Build Page object via Bludit API so title, permalink etc. are authoritative
       $page = buildPage($key);
       if (!($page instanceof Page)) {
         continue;
       }
 
-      // Nur veroefentlichte bzw. optional geplante Beitraege werten
+      // Only consider published pages or, if enabled, scheduled ones
       $includeScheduled = ($this->getValue('includeScheduled') !== '0');
       $isPublished      = $page->published();
       $isScheduled      = $page->scheduled();
@@ -414,17 +518,17 @@ class pluginKeywordGapAnalyzer extends Plugin
       $content     = strtolower((string)$page->content());
       $description = strtolower((string)$page->description());
 
-      // Tags als Klartext hinzunehmen
+      // Include tags as plain text
       $tagsText  = '';
       $tagsArray = $page->tags(true);
       if (is_array($tagsArray)) {
         $tagsText = strtolower(implode(' ', array_values($tagsArray)));
       }
 
-      // Alles in einen grossen Text zusammenfassen
+      // Aggregate everything into one large text blob
       $text = $title . ' ' . $description . ' ' . $content . ' ' . $tagsText;
 
-      // Keyword-Suche
+      // Keyword matching
       foreach ($keywords as $keyword) {
         if ($this->matchesKeyword($text, $keyword, $matchMode)) {
           $results[$keyword]['count']++;
@@ -441,6 +545,11 @@ class pluginKeywordGapAnalyzer extends Plugin
     return $results;
   }
 
+  /**
+   * Load page metadata directly from the database file for keyword analysis.
+   *
+   * @return array
+   */
   private function loadPagesForKeywordAnalysis()
   {
     $result = array();
@@ -455,7 +564,7 @@ class pluginKeywordGapAnalyzer extends Plugin
       return $result;
     }
 
-    // Erste Zeile mit PHP-Schutz entfernen, Rest ist JSON
+    // Remove the PHP guard line; the remaining content is JSON
     array_shift($lines);
     $json = implode("\n", $lines);
     $data = json_decode($json, true);
@@ -471,7 +580,7 @@ class pluginKeywordGapAnalyzer extends Plugin
         continue;
       }
 
-      // Datum auslesen
+      // Read date field
       if (!isset($row['date'])) {
         continue;
       }
@@ -482,12 +591,12 @@ class pluginKeywordGapAnalyzer extends Plugin
         $timestamp = null;
       }
 
-      // Felder fuer Status und Draft-Flag
+      // Fields used to detect status and draft state
       $statusField = isset($row['status']) ? (string)$row['status'] : '';
       $typeField   = isset($row['type']) ? (string)$row['type'] : '';
       $draftFlag   = isset($row['draft']) ? $row['draft'] : null;
 
-      // Draft-Erkennung (wie im Kalender-Plugin)
+      // Draft detection (mirrors calendar plugin)
       $isDraft = false;
 
       if ($statusField === 'draft' || $typeField === 'draft') {
@@ -503,15 +612,15 @@ class pluginKeywordGapAnalyzer extends Plugin
         }
       }
 
-      // Drafts komplett ignorieren
+      // Skip drafts entirely
       if ($isDraft) {
         continue;
       }
 
-      // Titel
+      // Title
       $title = isset($row['title']) ? (string)$row['title'] : (string)$key;
 
-      // Autosave-Versionen ausfiltern (wie im Kalender-Plugin)
+      // Filter autosave versions (same approach as calendar plugin)
       if (
         strpos($title, '[Automatische Speicherung]') !== false
         || strpos($key, 'autosave') !== false
@@ -519,14 +628,14 @@ class pluginKeywordGapAnalyzer extends Plugin
         continue;
       }
 
-      // Scheduled vs. published bestimmen (gleiches Prinzip wie Datei 1)
+      // Derive scheduled vs. published (same principle as file-based logic)
       $isExplicitScheduled = ($statusField === 'scheduled' || $typeField === 'scheduled');
       $isScheduled = $isExplicitScheduled
         || ($timestamp !== null && $timestamp >= $todayMidnight);
 
       $status = $isScheduled ? 'scheduled' : 'published';
 
-      // Inhalt und weitere Felder fuer deine Analyse
+      // Content and other fields relevant for the analysis
       $content     = isset($row['content']) ? (string)$row['content'] : '';
       $description = isset($row['description']) ? (string)$row['description'] : '';
       $tags        = (isset($row['tags']) && is_array($row['tags']))
@@ -541,7 +650,7 @@ class pluginKeywordGapAnalyzer extends Plugin
         'tags'        => $tags,
         'date'        => $dateRaw,
         'timestamp'   => $timestamp,
-        'status'      => $status // 'scheduled' oder 'published'
+        'status'      => $status // 'scheduled' or 'published'
       );
     }
 
@@ -549,12 +658,17 @@ class pluginKeywordGapAnalyzer extends Plugin
   }
 
   /**
-   * Prueft, ob ein Keyword im Text vorkommt, basierend auf dem gewaehlten Modus.
+   * Check whether a keyword occurs in text using the configured mode.
    *
    * $mode:
-   * - phrase: exakte Phrase
-   * - all   : alle Woerter muessen vorkommen (AND)
-   * - any   : mindestens ein Wort reicht (OR)
+   * - phrase: exact phrase
+   * - all   : all words must be present (AND)
+   * - any   : at least one word is enough (OR)
+   *
+   * @param string $text
+   * @param string $keyword
+   * @param string $mode
+   * @return bool
    */
   private function matchesKeyword($text, $keyword, $mode)
   {
@@ -565,16 +679,16 @@ class pluginKeywordGapAnalyzer extends Plugin
       return false;
     }
 
-    // Sicherstellen, dass alles klein ist
+    // Normalize to lowercase
     $text    = strtolower($text);
     $keyword = strtolower($keyword);
 
-    // Exakte Phrase
+    // Exact phrase
     if ($mode === 'phrase') {
       return (strpos($text, $keyword) !== false);
     }
 
-    // In Woerter splitten (einfach nach Leerzeichen)
+    // Split into words (simple whitespace)
     $words = preg_split('/\s+/', $keyword);
     $words = array_filter($words, function ($w) {
       return $w !== '';
@@ -585,7 +699,7 @@ class pluginKeywordGapAnalyzer extends Plugin
     }
 
     if ($mode === 'all') {
-      // Alle Woerter muessen vorkommen (AND)
+      // All words must appear (AND)
       foreach ($words as $word) {
         if (strpos($text, $word) === false) {
           return false;
@@ -595,7 +709,7 @@ class pluginKeywordGapAnalyzer extends Plugin
     }
 
     if ($mode === 'any') {
-      // Mindestens ein Wort reicht (OR)
+      // Any word is sufficient (OR)
       foreach ($words as $word) {
         if (strpos($text, $word) !== false) {
           return true;
@@ -604,22 +718,52 @@ class pluginKeywordGapAnalyzer extends Plugin
       return false;
     }
 
-    // Fallback: wie phrase
+    // Fallback: behave like phrase
     return (strpos($text, $keyword) !== false);
   }
 
   /**
-   * Baut eine HTML-Tabelle mit den Analyseergebnissen inklusive Status
-   * (Gap / Unterabgedeckt / Gut abgedeckt), einfacher Farbmarkierung
-   * und Gruppierung nach Themenbereich.
+   * Render the analysis table including status, grouping, and priority markers.
+   *
+   * @param array $results     Keyword counts and page lists
+   * @param array $groups      Keyword => group map
+   * @param array $orders      Keyword => input order
+   * @param array $groupOrder  Group => input order
+   * @param array $priorities  Keyword => priority
+   * @return string
    */
   private function renderResultsTable($results, $groups = array(), $orders = array(), $groupOrder = array(), $priorities = array())
   {
+    global $L;
+
     if (empty($results)) {
       return '';
     }
 
-    // Ergebnisse in eine Liste mit Gruppen-, Reihenfolge- und Prioritaetsinfo ueberfuehren
+    // Localized labels used throughout the table
+    $statusGap       = $L->get('kga-status-gap');
+    $statusUnder     = $L->get('kga-status-under');
+    $statusGood      = $L->get('kga-status-good');
+    $legendLabel     = $L->get('kga-legend-label');
+    $legendGap       = $L->get('kga-legend-gap');
+    $legendUnder     = $L->get('kga-legend-under');
+    $legendGood      = $L->get('kga-legend-good');
+    $legendPrio      = $L->get('kga-legend-prio');
+    $colKeyword      = $L->get('kga-table-header-keyword');
+    $colPrio         = $L->get('kga-table-header-prio');
+    $colStatus       = $L->get('kga-table-header-status');
+    $colCount        = $L->get('kga-table-header-count');
+    $colExamples     = $L->get('kga-table-header-examples');
+    $colAction       = $L->get('kga-table-header-action');
+    $analysisHead    = $L->get('kga-analysis-title');
+    $summaryKeywords = $L->get('kga-summary-keywords');
+    $summaryGaps     = $L->get('kga-summary-gaps');
+    $summaryUnder    = $L->get('kga-summary-under');
+    $summaryGood     = $L->get('kga-summary-good');
+    $noExamples      = $L->get('kga-no-examples');
+    $createLabel     = $L->get('kga-create-post');
+
+    // Map associative results to list with grouping/order/priority metadata
     $rows = array();
     foreach ($results as $keyword => $data) {
       $groupName       = isset($groups[$keyword]) ? $groups[$keyword] : 'Allgemein';
@@ -643,9 +787,9 @@ class pluginKeywordGapAnalyzer extends Plugin
       $sortMode = 'input';
     }
 
-    // Sortierung:
-    // - sortMode = input  -> Reihenfolge wie in der Textarea (Gruppen- und Keyword-Reihenfolge)
-    // - sortMode = status -> bisheriges Verhalten (Gruppe alphabetisch, dann Treffer, dann Keyword)
+    // Sorting modes:
+    // - input  -> keep group/keyword order from textarea
+    // - status -> previous behavior: group alphabetically, then hits, then keyword
     usort($rows, function ($a, $b) use ($sortMode) {
       if ($sortMode === 'input') {
         if ($a['groupOrder'] === $b['groupOrder']) {
@@ -666,7 +810,7 @@ class pluginKeywordGapAnalyzer extends Plugin
       }
     });
 
-    // Erste Runde: Status bestimmen und Gruppen-Statistiken aufbauen
+    // First pass: derive status and build group statistics
     $rowsEnhanced = array();
     $groupStats   = array();
 
@@ -680,17 +824,17 @@ class pluginKeywordGapAnalyzer extends Plugin
       $count    = $row['count'];
       $priority = isset($row['priority']) ? $row['priority'] : 'normal';
 
-      // Status bestimmen
+      // Determine status
       if ($count === 0) {
-        $status   = 'Gap';
+        $status   = $statusGap;
         $rowClass = 'kga-gap';
         $statKey  = 'gap';
       } elseif ($count < $goodThreshold) {
-        $status   = 'Unterabgedeckt';
+        $status   = $statusUnder;
         $rowClass = 'kga-under';
         $statKey  = 'under';
       } else {
-        $status   = 'Gut abgedeckt';
+        $status   = $statusGood;
         $rowClass = 'kga-good';
         $statKey  = 'good';
       }
@@ -715,17 +859,17 @@ class pluginKeywordGapAnalyzer extends Plugin
       $rowsEnhanced[] = $row;
     }
 
-    // Wrapper fuer etwas Abstand zum Rest
+    // Wrapper to add spacing to the rest of the form
     $html = '<hr/>';
 
     $html .= '<div class="kga-wrapper" style="margin-top:20px;">';
 
-    $html .= '<h3 style="margin-bottom:10px;">Analyse</h3>';
-    $html .= '<p style="margin-bottom:12px;"><strong>Legende:</strong> ';
-    $html .= '<span class="kga-badge kga-badge-gap">Gap</span> ';
-    $html .= '<span class="kga-badge kga-badge-under">Unterabgedeckt</span> ';
-    $html .= '<span class="kga-badge kga-badge-good">Gut abgedeckt</span> ';
-    $html .= '<span class="kga-badge kga-badge-prio">Prioritaet !</span>';
+    $html .= '<h3 style="margin-bottom:10px;">' . htmlspecialchars($analysisHead, ENT_QUOTES, 'UTF-8') . '</h3>';
+    $html .= '<p style="margin-bottom:12px;"><strong>' . htmlspecialchars($legendLabel, ENT_QUOTES, 'UTF-8') . '</strong> ';
+    $html .= '<span class="kga-badge kga-badge-gap">' . htmlspecialchars($legendGap, ENT_QUOTES, 'UTF-8') . '</span> ';
+    $html .= '<span class="kga-badge kga-badge-under">' . htmlspecialchars($legendUnder, ENT_QUOTES, 'UTF-8') . '</span> ';
+    $html .= '<span class="kga-badge kga-badge-good">' . htmlspecialchars($legendGood, ENT_QUOTES, 'UTF-8') . '</span> ';
+    $html .= '<span class="kga-badge kga-badge-prio">' . htmlspecialchars($legendPrio, ENT_QUOTES, 'UTF-8') . '</span>';
     $html .= '</p>';
 
     // CSS
@@ -883,12 +1027,12 @@ class pluginKeywordGapAnalyzer extends Plugin
 
     $html .= '<table class="table kga-table">';
     $html .= '<thead><tr>';
-    $html .= '<th style="width:28%;">Keyword</th>';
-    $html .= '<th style="width:8%;">Prio</th>';
-    $html .= '<th style="width:15%;">Status</th>';
-    $html .= '<th style="width:8%;">Treffer</th>';
-    $html .= '<th>Beispiele</th>';
-    $html .= '<th style="width:12%;">Aktion</th>';
+    $html .= '<th style="width:28%;">' . htmlspecialchars($colKeyword, ENT_QUOTES, 'UTF-8') . '</th>';
+    $html .= '<th style="width:8%;">' . htmlspecialchars($colPrio, ENT_QUOTES, 'UTF-8') . '</th>';
+    $html .= '<th style="width:15%;">' . htmlspecialchars($colStatus, ENT_QUOTES, 'UTF-8') . '</th>';
+    $html .= '<th style="width:8%;">' . htmlspecialchars($colCount, ENT_QUOTES, 'UTF-8') . '</th>';
+    $html .= '<th>' . htmlspecialchars($colExamples, ENT_QUOTES, 'UTF-8') . '</th>';
+    $html .= '<th style="width:12%;">' . htmlspecialchars($colAction, ENT_QUOTES, 'UTF-8') . '</th>';
     $html .= '</tr></thead><tbody>';
 
     $currentGroup = null;
@@ -903,7 +1047,7 @@ class pluginKeywordGapAnalyzer extends Plugin
       $priorityClass   = isset($row['priorityClass']) ? $row['priorityClass'] : '';
       $pagesForKeyword = isset($row['pages']) && is_array($row['pages']) ? $row['pages'] : array();
 
-      // Gruppen-Ueberschrift mit Zusammenfassung und Prozent-Badge
+      // Group header with summary and percentage badge
       if ($group !== $currentGroup) {
         $currentGroup = $group;
 
@@ -914,7 +1058,7 @@ class pluginKeywordGapAnalyzer extends Plugin
           'good'  => 0
         );
 
-        // Prozentuale Abdeckung: Anteil der Keywords, die als "Gut abgedeckt" gelten
+        // Percentage coverage: share of keywords marked as "well covered"
         $totalKeywords  = max(1, (int)$stats['total']);
         $goodKeywords   = (int)$stats['good'];
         if ($goodKeywords < 0) {
@@ -935,10 +1079,10 @@ class pluginKeywordGapAnalyzer extends Plugin
 
         $summaryHeader = $group;
 
-        $summaryText = ' Keywords: ' . $stats['total'];
-        $summaryText .= ' | Gaps: ' . $stats['gap'];
-        $summaryText .= ' | Unterabgedeckt: ' . $stats['under'];
-        $summaryText .= ' | Gut abgedeckt: ' . $stats['good'];
+        $summaryText = ' ' . $summaryKeywords . ' ' . $stats['total'];
+        $summaryText .= ' | ' . $summaryGaps . ' ' . $stats['gap'];
+        $summaryText .= ' | ' . $summaryUnder . ' ' . $stats['under'];
+        $summaryText .= ' | ' . $summaryGood . ' ' . $stats['good'];
 
         $html .= '<tr class="kga-group-row">';
         $html .= '<td colspan="6">';
@@ -953,10 +1097,10 @@ class pluginKeywordGapAnalyzer extends Plugin
         $html .= '</tr>';
       }
 
-      // Beispiele
+      // Examples
       if (!empty($pagesForKeyword)) {
         $titlesHtml = '<ul class="kga-examples">';
-        // Maximal 5 Beispiele
+        // Limit to 5 examples
         $examples = array_slice($pagesForKeyword, 0, 5);
         foreach ($examples as $p) {
           $title = isset($p['title']) ? $p['title'] : '';
@@ -971,13 +1115,13 @@ class pluginKeywordGapAnalyzer extends Plugin
         }
         $titlesHtml .= '</ul>';
       } else {
-        $titlesHtml = '<em style="color:#777;">Keine</em>';
+        $titlesHtml = '<em style="color:#777;">' . htmlspecialchars($noExamples, ENT_QUOTES, 'UTF-8') . '</em>';
       }
 
-      // URL fuer "Beitrag anlegen"
+      // URL for "Beitrag anlegen"
       $createUrl = DOMAIN_ADMIN . 'new-content?kga_keyword=' . urlencode($keyword);
 
-      // Prioritaetsanzeige
+      // Priority indicator
       if ($priority === 'high') {
         $prioHtml = '<span class="kga-badge kga-badge-prio">!</span>';
       } else {
@@ -986,14 +1130,14 @@ class pluginKeywordGapAnalyzer extends Plugin
 
       $trClass = trim($rowClass . ' ' . $priorityClass);
 
-      // Keywordzeile
+      // Keyword row
       $html .= '<tr class="' . $trClass . '">';
       $html .= '<td>' . htmlspecialchars($keyword, ENT_QUOTES, 'UTF-8') . '</td>';
       $html .= '<td>' . $prioHtml . '</td>';
       $html .= '<td>' . htmlspecialchars($status, ENT_QUOTES, 'UTF-8') . '</td>';
       $html .= '<td>' . $count . '</td>';
       $html .= '<td>' . $titlesHtml . '</td>';
-      $html .= '<td><a href="' . $createUrl . '" class="kga-btn">Beitrag anlegen</a></td>';
+      $html .= '<td><a href="' . $createUrl . '" class="kga-btn">' . htmlspecialchars($createLabel, ENT_QUOTES, 'UTF-8') . '</a></td>';
       $html .= '</tr>';
     }
 
